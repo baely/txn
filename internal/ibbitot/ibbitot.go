@@ -6,7 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"html"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"os"
@@ -29,7 +29,8 @@ type PresenceService struct {
 	router          chi.Router
 	logger          *slog.Logger
 	mutex           sync.RWMutex
-	isInOffice      bool
+	webInOffice     bool // shown on the web page (and Slack)
+	jsonInOffice    bool // returned by /raw and /json
 	subtitle        string
 	lastUpdated     time.Time
 	indexPage       []byte
@@ -87,6 +88,7 @@ func NewWithConfig(cfg *Config) *PresenceService {
 
 	// Register routes
 	r.Get("/raw", s.handleRawStatus)
+	r.Get("/json", s.handleJSONStatus)
 	r.Get("/", s.handleIndexPage)
 	r.Get("/favicon.ico", s.handleFavicon)
 	r.Get("/admin", s.handleAdminPage)
@@ -131,6 +133,19 @@ var (
 	//go:embed admin.html
 	adminHTML string
 
+	adminTemplate = template.Must(template.New("admin").Parse(adminHTML))
+
+	redirectTemplate = template.Must(template.New("redirect").Parse(`<!DOCTYPE html>
+<html>
+<head><title>Redirecting...</title></head>
+<body>
+<form id="redirect" method="POST" action="/admin">
+<input type="hidden" name="secret_code" value="{{.}}">
+</form>
+<script>document.getElementById('redirect').submit();</script>
+</body>
+</html>`))
+
 	//go:embed coffee-cup.png
 	coffeeCup []byte
 )
@@ -143,6 +158,25 @@ func (s *PresenceService) handleRawStatus(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "text/plain")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Write([]byte(status))
+}
+
+// handleJSONStatus returns the presence status as JSON
+func (s *PresenceService) handleJSONStatus(w http.ResponseWriter, r *http.Request) {
+	s.mutex.RLock()
+	payload := struct {
+		Status      string `json:"status"`
+		Description string `json:"description"`
+	}{Status: yesNo(s.jsonInOffice)}
+	if s.jsonInOffice {
+		payload.Description = s.subtitle
+	}
+	s.mutex.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		s.logger.Error("Failed to write JSON status", "error", err)
+	}
 }
 
 // handleIndexPage serves the main HTML page
@@ -209,22 +243,29 @@ func (s *PresenceService) handleAdminPage(w http.ResponseWriter, r *http.Request
 
 	// Valid code - show admin interface
 	s.mutex.RLock()
-	yesChecked := ""
-	noChecked := ""
-	if s.isInOffice {
-		yesChecked = "checked"
-	} else {
-		noChecked = "checked"
+	data := struct {
+		SecretCode   string
+		WebInOffice  bool
+		JSONInOffice bool
+		Subtitle     string
+	}{
+		SecretCode:   providedCode,
+		WebInOffice:  s.webInOffice,
+		JSONInOffice: s.jsonInOffice,
+		Subtitle:     s.subtitle,
 	}
-	subtitle := html.EscapeString(s.subtitle)
 	s.mutex.RUnlock()
 
-	// Render admin page with current state and secret code
-	page := fmt.Sprintf(adminHTML, yesChecked, noChecked, subtitle, html.EscapeString(providedCode))
+	var page bytes.Buffer
+	if err := adminTemplate.Execute(&page, data); err != nil {
+		s.logger.Error("Failed to render admin page", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	w.Write([]byte(page))
+	w.Write(page.Bytes())
 }
 
 // handleAdminUpdate processes admin form submissions
@@ -242,29 +283,22 @@ func (s *PresenceService) handleAdminUpdate(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Get form values
-	status := r.FormValue("status")
+	webInOffice := r.FormValue("web_status") == "yes"
+	jsonInOffice := r.FormValue("json_status") == "yes"
 	subtitle := r.FormValue("subtitle")
 
-	isInOffice := status == "yes"
-
 	s.logger.Info("Updating office status",
-		"is_in_office", isInOffice,
+		"web_in_office", webInOffice,
+		"json_in_office", jsonInOffice,
 		"subtitle", subtitle)
 
-	s.updateStatus(isInOffice, subtitle)
+	s.updateStatus(webInOffice, jsonInOffice, subtitle)
 
 	// Redirect back to admin page (send code via POST)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(fmt.Sprintf(`<!DOCTYPE html>
-<html>
-<head><title>Redirecting...</title></head>
-<body>
-<form id="redirect" method="POST" action="/admin">
-<input type="hidden" name="secret_code" value="%s">
-</form>
-<script>document.getElementById('redirect').submit();</script>
-</body>
-</html>`, html.EscapeString(secretCode))))
+	if err := redirectTemplate.Execute(w, secretCode); err != nil {
+		s.logger.Error("Failed to render redirect", "error", err)
+	}
 }
 
 // handleAPIUpdate processes JSON API updates with Bearer token auth
@@ -305,18 +339,19 @@ func (s *PresenceService) handleAPIUpdate(w http.ResponseWriter, r *http.Request
 		"is_in_office", isInOffice,
 		"description", body.Description)
 
-	s.updateStatus(isInOffice, body.Description)
+	s.updateStatus(isInOffice, isInOffice, body.Description)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"status":"ok"}`))
 }
 
-// updateStatus updates the office status and subtitle
-func (s *PresenceService) updateStatus(isInOffice bool, subtitle string) {
+// updateStatus updates the web and JSON office statuses and the subtitle
+func (s *PresenceService) updateStatus(webInOffice, jsonInOffice bool, subtitle string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.isInOffice = isInOffice
+	s.webInOffice = webInOffice
+	s.jsonInOffice = jsonInOffice
 	s.subtitle = strings.TrimSpace(subtitle)
 	s.lastUpdated = time.Now()
 
@@ -326,16 +361,12 @@ func (s *PresenceService) updateStatus(isInOffice bool, subtitle string) {
 	go s.saveCacheToFile()
 }
 
-// getPresenceStatus returns the current presence status as a string
+// getPresenceStatus returns the current machine-readable presence status
 func (s *PresenceService) getPresenceStatus() string {
 	s.mutex.RLock()
-	isInOffice := s.isInOffice
-	s.mutex.RUnlock()
+	defer s.mutex.RUnlock()
 
-	if isInOffice {
-		return "yes"
-	}
-	return "no"
+	return yesNo(s.jsonInOffice)
 }
 
 // refreshPage updates the index page with current data
@@ -349,10 +380,7 @@ func (s *PresenceService) refreshPage() {
 // refreshPageWithoutLock updates the index page with current data without acquiring the mutex
 // Caller must hold the mutex lock before calling this function
 func (s *PresenceService) refreshPageWithoutLock() {
-	status := "no"
-	if s.isInOffice {
-		status = "yes"
-	}
+	status := yesNo(s.webInOffice)
 
 	description := s.getPresenceDescription()
 	newPage := []byte(fmt.Sprintf(indexHTML, status, description))
@@ -375,7 +403,7 @@ func (s *PresenceService) refreshPageWithoutLock() {
 
 // getPresenceDescription returns the current subtitle
 func (s *PresenceService) getPresenceDescription() string {
-	if !s.isInOffice || s.subtitle == "" {
+	if !s.webInOffice || s.subtitle == "" {
 		return ""
 	}
 	return s.subtitle
@@ -432,7 +460,7 @@ func (s *PresenceService) runDailyRefresher() {
 
 		// Reset status to "no" at midnight
 		s.logger.Info("Daily reset: setting status to 'no'")
-		s.updateStatus(false, "")
+		s.updateStatus(false, false, "")
 
 		// Short sleep to avoid potential race conditions
 		time.Sleep(time.Second)
@@ -440,6 +468,14 @@ func (s *PresenceService) runDailyRefresher() {
 }
 
 // Helper functions
+
+// yesNo converts a presence flag to its "yes"/"no" representation
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
 
 // must panics if the given error is not nil
 func must[T any](t T, err error) T {
@@ -451,18 +487,23 @@ func must[T any](t T, err error) T {
 
 // cacheData represents the structure of the cached data file
 type cacheData struct {
-	IsInOffice  bool      `json:"is_in_office"`
-	Subtitle    string    `json:"subtitle"`
-	LastUpdated time.Time `json:"last_updated"`
+	// IsInOffice is the web page status (name kept for existing cache files)
+	IsInOffice bool `json:"is_in_office"`
+	// JSONInOffice is nil in cache files written before the statuses were split
+	JSONInOffice *bool     `json:"json_in_office,omitempty"`
+	Subtitle     string    `json:"subtitle"`
+	LastUpdated  time.Time `json:"last_updated"`
 }
 
 // saveCacheToFile persists the cached state to disk
 func (s *PresenceService) saveCacheToFile() {
 	s.mutex.RLock()
+	jsonInOffice := s.jsonInOffice
 	cache := cacheData{
-		IsInOffice:  s.isInOffice,
-		Subtitle:    s.subtitle,
-		LastUpdated: s.lastUpdated,
+		IsInOffice:   s.webInOffice,
+		JSONInOffice: &jsonInOffice,
+		Subtitle:     s.subtitle,
+		LastUpdated:  s.lastUpdated,
 	}
 	s.mutex.RUnlock()
 
@@ -507,7 +548,11 @@ func (s *PresenceService) loadCacheFromFile() {
 	}
 
 	s.mutex.Lock()
-	s.isInOffice = cache.IsInOffice
+	s.webInOffice = cache.IsInOffice
+	s.jsonInOffice = cache.IsInOffice
+	if cache.JSONInOffice != nil {
+		s.jsonInOffice = *cache.JSONInOffice
+	}
 	s.subtitle = cache.Subtitle
 	s.lastUpdated = cache.LastUpdated
 	s.mutex.Unlock()
